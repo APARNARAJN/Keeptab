@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="ml">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kadam Book</title>
+<style>
+:root{--paper:#f3ecd8;--line:#b9c9d6;--ink:#1d2a44;--red:#b3342b;--green:#2f6b4f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.5 "Noto Sans Malayalam",system-ui,sans-serif;
+ background-image:repeating-linear-gradient(transparent 0 31px,var(--line) 31px 32px);min-height:100vh}
+main{max-width:560px;margin:0 auto;padding:20px 16px 40px;border-left:2px solid var(--red)}
+h1{font:700 28px/1.2 Georgia,serif;margin:8px 0 2px}
+.sub{margin:0 0 18px;opacity:.7;font-size:14px}
+#mic{width:100%;padding:22px;font-size:20px;font-weight:700;border:2px solid var(--ink);background:var(--ink);color:var(--paper);border-radius:6px;cursor:pointer}
+#mic.on{background:var(--red);border-color:var(--red)}
+#mic:focus-visible,button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#heard,#say{min-height:28px;margin:14px 0 0}
+#heard{opacity:.7;font-style:italic}
+#say{font-weight:700}
+#confirm{display:none;gap:10px;margin-top:10px}
+#confirm.show{display:flex}
+#confirm button{flex:1;padding:12px;font-size:17px;border:2px solid var(--ink);background:transparent;border-radius:6px;cursor:pointer}
+table{width:100%;border-collapse:collapse;margin-top:26px}
+td{padding:4px 6px;border-bottom:1px solid var(--line)}
+td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.owe{color:var(--red);font-weight:700}
+.empty{opacity:.6;margin-top:26px}
+#err{color:var(--red);font-size:14px;margin-top:10px}
+@media (prefers-reduced-motion:no-preference){#mic{transition:background .15s}}
+</style>
+</head>
+<body>
+<main>
+<h1>Kadam Book</h1>
+<p class="sub">Press the button and speak. "Raju-nu 200 rupa kadam" or "Raju 50 thannu" or "Raju-nu ethra baaki?"</p>
+<button id="mic">Speak</button>
+<div id="heard"></div>
+<div id="say"></div>
+<div id="confirm"><button id="yes">Shari</button><button id="no">Alla</button></div>
+<div id="err"></div>
+<div id="ledger"></div>
+</main>
+<script>
+// ---------- state ----------
+let ledger = [];          // {name, amount, type:'credit'|'payment', at}
+let pending = null;       // parsed entry waiting for confirmation
+try { ledger = JSON.parse(localStorage.getItem('kadam') || '[]'); } catch (e) {}
+const save = () => { try { localStorage.setItem('kadam', JSON.stringify(ledger)); } catch (e) {} };
+
+// ---------- parsing (STEP 1: rule-based placeholder; step 2 replaces this with LLM tool-calling) ----------
+const CREDIT = /കടം|kadam|credit|വാങ്ങി|vangi/i;
+const PAYMENT = /തന്നു|തിരിച്ച|thannu|paid|pay|തിരികെ/i;
+const QUERY = /ബാക്കി|baaki|balance|എത്ര|ethra/i;
+const YES = /ശരി|അതെ|ആണ്|shari|yes|sheri|ok/i;
+const NO = /അല്ല|വേണ്ട|alla|no|venda/i;
+const ML_DIGITS = {'൦':0,'൧':1,'൨':2,'൩':3,'൪':4,'൫':5,'൬':6,'൭':7,'൮':8,'൯':9};
+
+function parseRules(text) {
+  const t = text.replace(/[൦-൯]/g, c => ML_DIGITS[c]);
+  const num = t.match(/\d+/);
+  // name = words before the number/keywords, with common suffixes (-nu, -inu) trimmed
+  let name = t.split(/\d|രൂപ|rupa|rs|kadam|കടം|thannu|തന്നു|baaki|ബാക്കി|ethra|എത്ര/i)[0].trim();
+  name = name.replace(/(-?nu|-?ന്|ിന്|ക്ക്)$/i, '').trim();
+  if (QUERY.test(t) && name) return {kind:'query', name};
+  if (!num || !name) return {kind:'unclear'};
+  const type = PAYMENT.test(t) ? 'payment' : CREDIT.test(t) ? 'credit' : null;
+  if (!type) return {kind:'unclear'};
+  return {kind:'entry', name, amount:+num[0], type};
+}
+const balance = n => ledger.filter(e => e.name.toLowerCase() === n.toLowerCase())
+  .reduce((s, e) => s + (e.type === 'credit' ? e.amount : -e.amount), 0);
+
+// ---------- STEP 2: Gemini parser (falls back to parseRules if the call fails) ----------
+// ---------- STEP 2: Gemini parser via /api/gemini (falls back to parseRules if the call fails) ----------
+async function parse(text) {
+  const known = [...new Set(ledger.map(e => e.name))];
+  const sys = `You read short spoken sentences from a Kerala shopkeeper (Malayalam, Manglish or English) about a credit book (kadam). Return JSON only: {"kind":"entry"|"query"|"unclear","name":string,"amount":number,"type":"credit"|"payment"}. credit = customer took goods or owes more. payment = customer paid money back. name = the customer's name in English letters with no Malayalam suffix (രാജുവിന് -> Raju). If it is the same person as one of these known customers, use exactly their spelling: ${JSON.stringify(known)}. kind=query when asking how much someone owes. Spoken number words count (irupathi = 20, nooru = 100). Use unclear if the name or amount is missing.`;
+  try {
+    const r = await fetch('/api/gemini', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        systemInstruction: {parts: [{text: sys}]},
+        contents: [{parts: [{text}]}],
+        generationConfig: {responseMimeType: 'application/json', temperature: 0}
+      })
+    });
+    if (!r.ok) throw new Error('Gemini ' + r.status);
+    const j = await r.json();
+    const p = JSON.parse(j.candidates[0].content.parts[0].text);
+    if (p.kind === 'entry' && (!p.name || !(p.amount > 0) || !p.type)) return {kind: 'unclear'};
+    return p;
+  } catch (e) {
+    $('err').textContent = 'AI parser failed (' + e.message + '), using basic rules.';
+    return parseRules(text);
+  }
+}
+// ---------- speech ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const $ = id => document.getElementById(id);
+if (!SR) $('err').textContent = 'Voice input needs Chrome or Edge. Open this page there.';
+
+function speak(msg) {
+  $('say').textContent = msg;
+  if (!('speechSynthesis' in window)) return;
+  const u = new SpeechSynthesisUtterance(msg);
+  u.lang = 'ml-IN';
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+function listen(onText) {
+  if (!SR) return;
+  const r = new SR(); r.lang = 'ml-IN'; r.interimResults = false;
+  $('mic').classList.add('on'); $('mic').textContent = 'Listening…';
+  r.onresult = e => { const t = e.results[0][0].transcript; $('heard').textContent = '“' + t + '”'; onText(t); };
+  r.onerror = e => { $('err').textContent = 'Mic problem: ' + e.error; };
+  r.onend = () => { $('mic').classList.remove('on'); $('mic').textContent = 'Speak'; };
+  r.start();
+}
+
+// ---------- flow ----------
+async function handle(text) {
+  $('err').textContent = '';
+  if (pending) {                       // we are waiting for yes / no
+    if (YES.test(text)) return commit();
+    if (NO.test(text)) return cancel();
+    return speak('Shariyano alla-no ennu parayamo?');
+  }
+  const p = await parse(text);
+  if (p.kind === 'query') {
+    const b = balance(p.name);
+    return speak(p.name + '-nu ' + Math.abs(b) + ' rupa ' + (b > 0 ? 'baaki und' : b < 0 ? 'koduthath kooduthal' : 'baaki illa'));
+  }
+  if (p.kind !== 'entry') return speak('Manasilayilla. Onnu koodi parayamo? Per, thuka, kadam / thannu.');
+  pending = p;
+  $('confirm').classList.add('show');
+  speak(p.name + ', ' + p.amount + ' rupa ' + (p.type === 'credit' ? 'kadam' : 'thannu') + ', shariyano?');
+  listen(handle);
+}
+function commit() {
+  ledger.push({...pending, at: new Date().toISOString()}); save();
+  speak('Ezhuthi: ' + pending.name + ', ' + pending.amount + ' rupa.');
+  pending = null; $('confirm').classList.remove('show'); render();
+}
+function cancel() { pending = null; $('confirm').classList.remove('show'); speak('Sheri, ezhuthiyilla.'); }
+
+function render() {
+  const names = [...new Set(ledger.map(e => e.name))];
+  const rows = names.map(n => [n, balance(n)]).filter(r => r[1] !== 0).sort((a, b) => b[1] - a[1]);
+  $('ledger').innerHTML = rows.length
+    ? '<table>' + rows.map(r => `<tr><td>${r[0].replace(/</g,'&lt;')}</td><td class="owe">₹${r[1]}</td></tr>`).join('') + '</table>'
+    : '<p class="empty">No kadam yet. Say a name and an amount.</p>';
+}
+
+$('mic').onclick = () => listen(handle);
+$('yes').onclick = () => pending && commit();
+$('no').onclick = () => pending && cancel();
+render();
+</script>
+</body>
+</html>
