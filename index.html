@@ -71,38 +71,17 @@ function parseRules(text) {
 const balance = n => ledger.filter(e => e.name.toLowerCase() === n.toLowerCase())
   .reduce((s, e) => s + (e.type === 'credit' ? e.amount : -e.amount), 0);
 
-// ---------- STEP 2: Gemini parser (falls back to parseRules if the call fails) ----------
-const MODEL = 'gemini-2.5-flash'; // if you get a 404, copy the current Flash model name from AI Studio
-const getKey = () => { try { return localStorage.getItem('gkey'); } catch (e) { return null; } };
-function ensureKey() {
-  let k = getKey();
-  if (!k) {
-    k = prompt('Paste your Gemini API key (it stays in this browser only):');
-    if (k) { try { localStorage.setItem('gkey', k.trim()); } catch (e) {} }
-  }
-  return k && k.trim();
-}
+// ---------- STEP 2: LLM parser runs on the server (/api/parse); falls back to parseRules if it fails ----------
 async function parse(text) {
-  const key = ensureKey();
-  if (!key) return parseRules(text);
   const known = [...new Set(ledger.map(e => e.name))];
-  const sys = `You read short spoken sentences from a Kerala shopkeeper (Malayalam, Manglish or English) about a credit book (kadam). Return JSON only: {"kind":"entry"|"query"|"unclear","name":string,"amount":number,"type":"credit"|"payment"}. credit = customer took goods or owes more. payment = customer paid money back. name = the customer's name in English letters with no Malayalam suffix (രാജുവിന് -> Raju). If it is the same person as one of these known customers, use exactly their spelling: ${JSON.stringify(known)}. kind=query when asking how much someone owes. Spoken number words count (irupathi = 20, nooru = 100). Use unclear if the name or amount is missing. If name and amount are clear but the sentence does not say whether it is credit or payment, set type to null.`;
   try {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+    const r = await fetch('/api/parse', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', 'x-goog-api-key': key},
-      body: JSON.stringify({
-        systemInstruction: {parts: [{text: sys}]},
-        contents: [{parts: [{text}]}],
-        generationConfig: {responseMimeType: 'application/json', temperature: 0}
-      })
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text, known})
     });
-    if (!r.ok) {
-      if (r.status === 400 || r.status === 403) { try { localStorage.removeItem('gkey'); } catch (e) {} }
-      throw new Error('Gemini ' + r.status);
-    }
-    const j = await r.json();
-    const p = JSON.parse(j.candidates[0].content.parts[0].text);
+    if (!r.ok) throw new Error('server ' + r.status);
+    const p = await r.json();
     if (p.kind === 'entry' && (!p.name || !(p.amount > 0))) return {kind: 'unclear'};
     if (p.type !== 'credit' && p.type !== 'payment') p.type = null;
     return p;
