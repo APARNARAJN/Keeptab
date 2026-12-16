@@ -71,26 +71,31 @@ function parseRules(text) {
 const balance = n => ledger.filter(e => e.name.toLowerCase() === n.toLowerCase())
   .reduce((s, e) => s + (e.type === 'credit' ? e.amount : -e.amount), 0);
 
-// ---------- STEP 2: LLM parser runs on the server (/api/parse); falls back to parseRules if it fails ----------
+// ---------- STEP 2: Gemini parser (falls back to parseRules if the call fails) ----------
+// ---------- STEP 2: Gemini parser via /api/gemini (falls back to parseRules if the call fails) ----------
 async function parse(text) {
   const known = [...new Set(ledger.map(e => e.name))];
+  const sys = `You read short spoken sentences from a Kerala shopkeeper (Malayalam, Manglish or English) about a credit book (kadam). Return JSON only: {"kind":"entry"|"query"|"unclear","name":string,"amount":number,"type":"credit"|"payment"}. credit = customer took goods or owes more. payment = customer paid money back. name = the customer's name in English letters with no Malayalam suffix (രാജുവിന് -> Raju). If it is the same person as one of these known customers, use exactly their spelling: ${JSON.stringify(known)}. kind=query when asking how much someone owes. Spoken number words count (irupathi = 20, nooru = 100). Use unclear if the name or amount is missing.`;
   try {
-    const r = await fetch('/api/parse', {
+    const r = await fetch('/api/gemini', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({text, known})
+      body: JSON.stringify({
+        systemInstruction: {parts: [{text: sys}]},
+        contents: [{parts: [{text}]}],
+        generationConfig: {responseMimeType: 'application/json', temperature: 0}
+      })
     });
-    if (!r.ok) throw new Error('server ' + r.status);
-    const p = await r.json();
-    if (p.kind === 'entry' && (!p.name || !(p.amount > 0))) return {kind: 'unclear'};
-    if (p.type !== 'credit' && p.type !== 'payment') p.type = null;
+    if (!r.ok) throw new Error('Gemini ' + r.status);
+    const j = await r.json();
+    const p = JSON.parse(j.candidates[0].content.parts[0].text);
+    if (p.kind === 'entry' && (!p.name || !(p.amount > 0) || !p.type)) return {kind: 'unclear'};
     return p;
   } catch (e) {
     $('err').textContent = 'AI parser failed (' + e.message + '), using basic rules.';
     return parseRules(text);
   }
 }
-
 // ---------- speech ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const $ = id => document.getElementById(id);
@@ -108,21 +113,14 @@ function listen(onText) {
   const r = new SR(); r.lang = 'ml-IN'; r.interimResults = false;
   $('mic').classList.add('on'); $('mic').textContent = 'Listening…';
   r.onresult = e => { const t = e.results[0][0].transcript; $('heard').textContent = '“' + t + '”'; onText(t); };
-  r.onerror = e => { if (e.error !== 'no-speech') $('err').textContent = 'Mic problem: ' + e.error; };
+  r.onerror = e => { $('err').textContent = 'Mic problem: ' + e.error; };
   r.onend = () => { $('mic').classList.remove('on'); $('mic').textContent = 'Speak'; };
   r.start();
 }
 
 // ---------- flow ----------
-let asking = null;                   // entry waiting for "kadamo / thannathano?"
 async function handle(text) {
   $('err').textContent = '';
-  if (asking) {
-    const t = PAYMENT.test(text) ? 'payment' : CREDIT.test(text) ? 'credit' : null;
-    if (!t) { speak('Kadamo, thannathano?'); return listen(handle); }
-    const p = {...asking, type: t}; asking = null;
-    return askConfirm(p);
-  }
   if (pending) {                       // we are waiting for yes / no
     if (YES.test(text)) return commit();
     if (NO.test(text)) return cancel();
@@ -134,10 +132,6 @@ async function handle(text) {
     return speak(p.name + '-nu ' + Math.abs(b) + ' rupa ' + (b > 0 ? 'baaki und' : b < 0 ? 'koduthath kooduthal' : 'baaki illa'));
   }
   if (p.kind !== 'entry') return speak('Manasilayilla. Onnu koodi parayamo? Per, thuka, kadam / thannu.');
-  if (!p.type) { asking = p; speak(p.name + ', ' + p.amount + ' rupa. Kadamo, thannathano?'); return listen(handle); }
-  askConfirm(p);
-}
-function askConfirm(p) {
   pending = p;
   $('confirm').classList.add('show');
   speak(p.name + ', ' + p.amount + ' rupa ' + (p.type === 'credit' ? 'kadam' : 'thannu') + ', shariyano?');
